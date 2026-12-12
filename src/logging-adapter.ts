@@ -737,15 +737,24 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
     // sending, not paid for with a 400 on every request; stream()'s retry learns it the first time. A non-Claude
     // id's caller effort is the caller's call.
     const own = (request.extra as { output_config?: { effort?: unknown } } | undefined)?.output_config?.effort;
-    if (typeof own === 'string' && (EFFORT_LEVELS as readonly string[]).includes(own)
-      && /(^|[/.:])claude-/.test(effortModelKey(request.model)) && knownToRefuseEffort(request.model, own as EffortLevel)) {
-      this.sayNotSent(request.model, own as EffortLevel);
-      request = withoutEffort(request);
-    }
+    const ownLevel = typeof own === 'string' && (EFFORT_LEVELS as readonly string[]).includes(own) ? own as EffortLevel : undefined;
+    // A non-Claude id's fail-closed default is not a refusal of the caller's level: there only a refusal this
+    // process learned from the model counts, so the caller pays one 400, not one per request.
+    const ownRefused = ownLevel !== undefined && (/(^|[/.:])claude-/.test(effortModelKey(request.model))
+      ? knownToRefuseEffort(request.model, ownLevel)
+      : refusedEffort.has(`${effortModelKey(request.model)}:${ownLevel}`));
     const effort = this.getReasoning?.()?.effort;
-    if (!effort || effort === 'default') return request;
-    if (!modelAcceptsEffort(request.model, effort)) {
-      this.sayNotSent(request.model, effort);
+    const hostLevel = effort && effort !== 'default' ? effort : undefined;
+    const hostSends = hostLevel !== undefined && modelAcceptsEffort(request.model, hostLevel);
+    if (ownRefused) {
+      request = withoutEffort(request);
+      // The host's accepted level replaces the caller's whatever it was: nothing to say about the caller's then.
+      if (!hostSends) this.sayNotSent(request.model, ownLevel!, 'the model default applies');
+    }
+    if (hostLevel === undefined) return request;
+    if (!hostSends) {
+      const remaining = (request.extra as { output_config?: { effort?: unknown } } | undefined)?.output_config?.effort;
+      this.sayNotSent(request.model, hostLevel, typeof remaining === 'string' ? `the request's own effort=${remaining} goes out` : 'the model default applies');
       return request;
     }
     const existing = (request.extra as { output_config?: Record<string, unknown> } | undefined)?.output_config;
@@ -759,13 +768,13 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
   }
 
   // Once per model and level, the model as the refusal rule keys it, so two spellings of one id say it once.
-  private sayNotSent(model: string, effort: EffortLevel): void {
+  private sayNotSent(model: string, effort: EffortLevel, applies: string): void {
     const key = `${effortModelKey(model)}:${effort}`;
     if (this.warnedEffort.has(key)) return;
     this.warnedEffort.add(key);
     console.error(
       `[reasoning-effort] ${model} does not accept effort=${effort} — not sent ` +
-        `(reasoning_effort stays set; the model default applies).`,
+        `(reasoning_effort stays set; ${applies}).`,
     );
   }
 

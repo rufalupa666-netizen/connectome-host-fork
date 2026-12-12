@@ -20,4 +20,4 @@
   thrown as it is and teaches nothing. An id
   that isn't a Claude model's (a third-party model behind
   `ANTHROPIC_BASE_URL`) still gets no effort, as before: its 400 might never
-  name the effort.
+  name the effort. A caller's own `output_config.effort` on a Claude id the process knows to refuse it, learned or in the closed set, is dropped before sending rather than refused on every request; on a non-Claude id, only a refusal the model gave is learned that way; where the host's own accepted level goes out, it replaces the caller's.
