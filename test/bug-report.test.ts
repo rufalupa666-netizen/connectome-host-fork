@@ -331,22 +331,50 @@ describe('the shapes', () => {
     }
   });
 
-  test('from a checkout git refuses to read, frames are named as outside one, and the scope says it could not tell', () => {
+  test('from a checkout git refuses to list, or with no git, the host\'s own frames are left out and the scope says why', () => {
     const root = scratch();
+    const had = { owner: process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER, path: process.env.PATH, dir: process.env.GIT_DIR };
     try {
       mkdirSync(join(root, 'src'));
-      writeFileSync(join(root, 'src/real.ts'), '// ours\n');
-      // A .git file that points nowhere: git -C <root> fails, as it does on a
-      // checkout another user owns, or with no git on the machine.
-      writeFileSync(join(root, '.git'), `gitdir: ${join(root, 'zz-no-such-gitdir')}\n`);
-      const scope = frameScope(root);
-      expect(scope.tracked).toBe(null);
-      const parsed = parseErrorLog([
-        'TypeError: x',
-        `    at a (${join(root, 'src/real.ts')}:2:1)`,
-      ].join('\n'), scope);
-      expect(parsed.errors[0]!.frames).toEqual(['connectome-host/src/real.ts:2']);
+      writeFileSync(join(root, 'src/tracked.ts'), '// tracked\n');
+      const git = (...args: string[]) => Bun.spawnSync(['git', '-C', root, ...args], { env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
+      git('init', '-q');
+      git('add', 'src/tracked.ts');
+      git('commit', '-q', '-m', 'x');
+      writeFileSync(join(root, `src/${CANARY}.ts`), '// a session wrote this\n');
+      const log = ['TypeError: x', `    at a (${join(root, 'src/tracked.ts')}:2:1)`, `    at b (${join(root, `src/${CANARY}.ts`)}:1:1)`].join('\n');
+      // The checkout owned by another user: git's own switch for its ownership check.
+      process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = '1';
+      const refused = frameScope(root);
+      expect(refused.unlisted).toBe(true);
+      expect(refused.tracked).toBe(null);
+      expect(parseErrorLog(log, refused).errors[0]!.frames).toEqual([]);
+      delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+      // No git on the machine (an empty PATH would fall back to the C library's default search path).
+      process.env.PATH = join(root, 'no-bin');
+      const noGit = frameScope(root);
+      expect(noGit.unlisted).toBe(true);
+      expect(parseErrorLog(log, noGit).errors[0]!.frames).toEqual([]);
+      process.env.PATH = had.path ?? '';
+      // An inherited GIT_DIR naming another repository is not git's answer about this one.
+      process.env.GIT_DIR = join(root, '.git');
+      const other = scratch();
+      try {
+        mkdirSync(join(other, 'src'));
+        writeFileSync(join(other, 'src/real.ts'), '// ours\n');
+        writeFileSync(join(other, '.git'), `gitdir: ${join(other, 'zz-no-such-gitdir')}\n`);
+        const scope = frameScope(other);
+        expect(scope.unlisted).toBe(true);
+      } finally { rmSync(other, { recursive: true, force: true }); }
+      // Listed as usual once git answers: the tracked file is named, the canary is not.
+      if (had.dir === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = had.dir;
+      const listed = frameScope(root);
+      expect(listed.unlisted).toBe(false);
+      expect(parseErrorLog(log, listed).errors[0]!.frames).toEqual(['connectome-host/src/tracked.ts:2']);
     } finally {
+      if (had.owner === undefined) delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER; else process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = had.owner;
+      process.env.PATH = had.path ?? '';
+      if (had.dir === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = had.dir;
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -654,6 +682,17 @@ describe('what the report says about itself', () => {
       writeFileSync(join(dir, 'tui-error.log'), `${'x'.repeat(4 * 1024 * 1024 + 10)}\n[mcpl] after\n`);
       const big = gatherBugReportFacts({ now: NOW, mode: 'tui', dataDir: dir, recipe: {}, liveServers: [], serverConfig: () => undefined, callLog: null });
       expect(buildBugReport('x', big).full.report).toContain("(only tui-error.log's last 4 MiB were read)");
+      expect(big.hostErrors?.framesUnlisted).toBe(false);
+      // Git refusing the host's own checkout: the report says the host's frames were left out, and why.
+      const owner = process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+      process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = '1';
+      try {
+        const refused = gatherBugReportFacts({ now: NOW, mode: 'tui', dataDir: dir, recipe: {}, liveServers: [], serverConfig: () => undefined, callLog: null });
+        expect(refused.hostErrors?.framesUnlisted).toBe(true);
+        expect(buildBugReport('x', refused).full.report).toContain("(frames in connectome-host's own code left out: git couldn't list the checkout)");
+      } finally {
+        if (owner === undefined) delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER; else process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = owner;
+      }
       expect(tailLines(join(dir, 'missing.log'), 10)).toBe(null);
     } finally {
       rmSync(dir, { recursive: true, force: true });
