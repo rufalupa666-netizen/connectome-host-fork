@@ -18,12 +18,12 @@ type Found = { path: string; field: z.ZodType };
 function unwrap(field: z.ZodType): z.ZodType {
   let f: z.ZodType = field;
   for (let i = 0; i < 16; i++) {
-    if (f instanceof z.ZodOptional || f instanceof z.ZodNullable || f instanceof z.ZodDefault || f instanceof z.ZodReadonly
-      || f instanceof z.ZodNonOptional || f instanceof z.ZodCatch) f = f.unwrap() as z.ZodType;
+    if (f instanceof z.ZodOptional || f instanceof z.ZodNullable || f instanceof z.ZodDefault || f instanceof z.ZodPrefault
+      || f instanceof z.ZodReadonly || f instanceof z.ZodNonOptional || f instanceof z.ZodCatch) f = f.unwrap() as z.ZodType;
     else if (f instanceof z.ZodLazy) f = f.unwrap() as z.ZodType;
-    else break;
+    else return f;
   }
-  return f;
+  throw new Error(`more than 16 wrappers around a field of the recipe schema (${field.constructor.name})`);
 }
 
 /** Every schema an object's field can be: the field itself, each branch of a union / intersection, both ends of a pipe. */
@@ -42,8 +42,19 @@ function objectsUnder(field: z.ZodType, path: string, depth: number): Array<[z.Z
   for (const b of branches(field)) {
     if (b instanceof z.ZodObject) out.push([b, path]);
     else if (b instanceof z.ZodArray) out.push(...objectsUnder(b.element as z.ZodType, `${path}[]`, depth + 1));
-    else if (b instanceof z.ZodTuple) (b.def.items as z.ZodType[]).forEach((item, i) => out.push(...objectsUnder(item, `${path}[${i}]`, depth + 1)));
+    else if (b instanceof z.ZodTuple) {
+      (b.def.items as z.ZodType[]).forEach((item, i) => out.push(...objectsUnder(item, `${path}[${i}]`, depth + 1)));
+      if (b.def.rest) out.push(...objectsUnder(b.def.rest as z.ZodType, `${path}[]`, depth + 1));
+    }
     else if (b instanceof z.ZodRecord || b instanceof z.ZodMap) out.push(...objectsUnder(b.valueType as z.ZodType, `${path}.*`, depth + 1));
+    else if (b instanceof z.ZodSet) out.push(...objectsUnder(b.def.valueType as z.ZodType, `${path}[]`, depth + 1));
+    else {
+      // A kind that holds schemas this walk doesn't read would hide fields: said loudly, so the guard keeps its promise as the schema grows.
+      const def = (b as { def: Record<string, unknown> }).def;
+      for (const key of ['innerType', 'shape', 'element', 'valueType', 'items', 'options', 'left', 'right', 'in', 'out']) {
+        if (key in def) throw new Error(`the walk doesn't read a ${b.constructor.name} (its def has ${key}) at ${path || 'the root'}`);
+      }
+    }
   }
   return out;
 }
@@ -70,7 +81,7 @@ const ratios = fields.filter((f) => /Ratio$/.test(last(f.path)));
  *  test or doc that states it. A listed field must exist and must still take its value, so tightening
  *  one later means removing its entry here. */
 const BY_DESIGN: Record<string, { takes: unknown[]; because: string }> = {
-  'agent.maxTokens': { takes: [0, 1.5], because: 'recipe-fit: "agent.maxTokens as 0: loads and runs as before"; a fractional one "still finds the first budget above it"; a negative, or one past the safe range, is refused here, since it reached the provider as max_tokens' },
+  'agent.maxTokens': { takes: [0], because: 'recipe-fit: "agent.maxTokens as 0: loads and runs as before"; a fraction, a negative, or one past the safe range is refused here, since it reached the provider as max_tokens' },
   'agent.contextBudgetTokens': { takes: [-1, 1.5, 1e16], because: 'number(): recipe-fit "a budget no larger than maxTokens, 0 and below included, is refused", by the fit, naming the head and tail; a fraction or a huge value is compared as it is, and the fit refuses what does not fit' },
   'agent.strategy.headWindowTokens': { takes: [-1, 1.5, 1e16], because: 'number(): recipe-fit "a head of zero or less is no head"; the fit sizes the rest' },
   'agent.strategy.recentWindowTokens': { takes: [-1, 1.5, 1e16], because: 'number(): recipe-fit "an own tail of zero or less is no tail"; the fit sizes the rest' },
@@ -129,7 +140,7 @@ describe('recipe values by the rule their names state', () => {
       [['modules', 'subagents', 'defaultModel'], '\t', 'Recipe modules.subagents.defaultModel must be "" or a string with a character that isn\'t whitespace'],
       [['agent', 'strategy', 'targetChunkTokens'], 0, 'Recipe agent.strategy.targetChunkTokens must be a positive safe integer'],
       [['agent', 'strategy', 'summaryTargetTokens'], 0, 'Recipe agent.strategy.summaryTargetTokens must be a positive safe integer'],
-      [['agent', 'maxTokens'], -1, 'Recipe agent.maxTokens must be a finite number from 0 to Number.MAX_SAFE_INTEGER'],
+      [['agent', 'maxTokens'], -1, 'Recipe agent.maxTokens must be a whole number from 0 to Number.MAX_SAFE_INTEGER'],
       [['agent', 'strategy', 'maxMessageTokens'], -1, 'Recipe agent.strategy.maxMessageTokens must be a non-negative safe integer'],
       [['agent', 'strategy', 'compressionSlackRatio'], 1, 'Recipe agent.strategy.compressionSlackRatio must be a number from 0 up to, not including, 1'],
       [['agent', 'strategy', 'kvUnified', 'policy', 'budgetHighRatio'], 1.5, 'budgetHighRatio must be a number from 0 to 1'],

@@ -48,7 +48,7 @@ describe('one message for every fault that one parse can judge', () => {
     const message = refusal(() => validateRecipe(base({ modules: { fetch: 'yes' }, speech: { locus: 'nowhere' } }, { maxTokens: 'lots' })));
     expect(message).toBe([
       'The recipe has 3 faults:',
-      '- Recipe agent.maxTokens must be a finite number from 0 to Number.MAX_SAFE_INTEGER, got "lots".',
+      '- Recipe agent.maxTokens must be a whole number from 0 to Number.MAX_SAFE_INTEGER, got "lots".',
       '- Recipe modules.fetch must be true, false or an object, got "yes".',
       '- Recipe speech.locus must be "delivery" or "latest-inbound", got "nowhere".',
     ].join('\n'));
@@ -92,7 +92,7 @@ describe('a message prints no value that came from the environment', () => {
 
   test('a load names the references as the author wrote them, and none of their values', async () => {
     const message = await loadsFrom(recipe, env);
-    expect(message).toContain('Recipe agent.maxTokens must be a finite number from 0 to Number.MAX_SAFE_INTEGER, got "${MAX}".');
+    expect(message).toContain('Recipe agent.maxTokens must be a whole number from 0 to Number.MAX_SAFE_INTEGER, got "${MAX}".');
     expect(message).toContain('Recipe agent.cacheTtl must be "5m" or "1h", got "x-${TOKEN}".');
     expect(message).toContain('Recipe modules.history must be true, false or an object, got "${TOKEN}".');
     expect(message).not.toContain('s3cret');

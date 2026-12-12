@@ -842,7 +842,7 @@ const agentShape = {
    *  (memory-defaults.ts, recipe-fit.ts). On a model the host knows a
    *  window for (on Anthropic's API, recipe-fit.ts), a load that resolves
    *  the system prompt refuses one over the model's maximum output. */
-  maxTokens: numberWhere('a finite number from 0 to Number.MAX_SAFE_INTEGER', (v) => v >= 0 && v <= Number.MAX_SAFE_INTEGER).optional(),
+  maxTokens: nonNegativeSafeInteger('a whole number from 0 to Number.MAX_SAFE_INTEGER').optional(),
   /**
    * Per-agent stream token budget — the accumulated-input ceiling at which the
    * framework breaks the stream and lets the strategy compress. Mirrors the
@@ -2720,7 +2720,8 @@ const recipeShapeDef = {
    */
   ownSettings: ownSettings.optional(),
 };
-/** The recipe's fields, for a test that walks them by name: a frozen copy, so nothing read from it can change the schema. */
+/** The recipe's fields, for a test that walks them by name. Its top level is frozen, so a test can't add or replace a
+ *  field; the field schemas themselves are the ones the recipe parses with, and are not to be changed. */
 export const recipeShape: Readonly<typeof recipeShapeDef> = Object.freeze({ ...recipeShapeDef });
 type RecipeShape = Exact<typeof recipeShapeDef>;
 
