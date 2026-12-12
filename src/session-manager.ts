@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { JsStore } from '@animalabs/chronicle';
 import { PRIVATE_DIR_MODE } from './update/data-swap.js';
 import { StartRefusal } from './update/host.js';
-import { writeJsonAtomic } from './update/contract.js';
+import { installRootFromEnv, writeJsonAtomic } from './update/contract.js';
 
 export interface SessionMeta {
   id: string;
@@ -23,6 +23,17 @@ export class SessionsIndexUnreadable extends Error {
     super(message);
     this.name = 'SessionsIndexUnreadable';
   }
+}
+
+/** Why an entry of the index isn't one the host's readers can use, or undefined when it is. */
+function entryFault(key: string, entry: unknown): string | undefined {
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return `is ${entry === null ? 'null' : Array.isArray(entry) ? 'an array' : `a ${typeof entry}`}, not an object`;
+  const e = entry as Record<string, unknown>;
+  if (e.id !== key) return typeof e.id === 'string' ? `has "id" ${JSON.stringify(e.id)}, not its key` : 'has no string "id"';
+  for (const field of ['name', 'createdAt', 'lastAccessedAt'] as const) {
+    if (typeof e[field] !== 'string') return `has no string ${JSON.stringify(field)}`;
+  }
+  return undefined;
 }
 
 export interface SessionIndex {
@@ -120,6 +131,15 @@ export class SessionManager {
       const what = parsed === null ? 'null' : Array.isArray(parsed) ? 'an array' : typeof parsed !== 'object' ? `a ${typeof parsed}` : 'an object without a "sessions" object';
       throw this.unreadable(`it parses, but as ${what}`);
     }
+    // The fields every reader of an entry uses: a listing sorts on lastAccessedAt, a switch by name finds
+    // on name, the store path is built from id. An entry without them would fail later with a stack
+    // naming no file, which is what this refusal is for.
+    const active = (parsed as { activeSessionId?: unknown }).activeSessionId;
+    if (typeof active !== 'string') throw this.unreadable(`it parses, but its "activeSessionId" is ${active === undefined ? 'missing' : `a ${typeof active}`}, not a string`);
+    for (const [key, entry] of Object.entries(sessions as Record<string, unknown>)) {
+      const fault = entryFault(key, entry);
+      if (fault !== undefined) throw this.unreadable(`it parses, but its entry ${JSON.stringify(key)} ${fault}`);
+    }
     return parsed as SessionIndex;
   }
 
@@ -129,23 +149,25 @@ export class SessionManager {
       ids = readdirSync(this.sessionsDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort();
     } catch { /* no sessions directory: nothing to list */ }
     const shown = ids.length > 8 ? `${ids.slice(0, 8).join(', ')}, …` : ids.join(', ');
-    const root = process.env.CONNECTOME_INSTALL_ROOT;
+    const root = installRootFromEnv();
     return new SessionsIndexUnreadable(
       `The sessions index, ${this.indexPath}, isn't the JSON the host wrote (${why}). ` +
       `It is as it was, and the sessions' stores are untouched in ${this.sessionsDir}` +
       (ids.length > 0 ? ` (${ids.length} session director${ids.length === 1 ? 'y' : 'ies'}, named by id: ${shown})` : '') + '. ' +
-      'To go on, move the file aside: the host then begins a new session, and those sessions stay unlisted until an index names ' +
-      'them (an object with "version": 1, "activeSessionId" and a "sessions" object keyed by id, each entry as the host writes it). ' +
-      (root !== undefined && root !== ''
-        ? `Where this install has switched releases, an update's copy of the data directory is under ${join(root, 'copy')} and dates from that switch, so it lists no session made since.`
-        : 'A host that isn\'t an install keeps no copy of the index.'),
+      'To go on, move the file aside: the next start begins a new session, and those sessions stay unlisted until an index names ' +
+      'them (an object with "version": 1, a string "activeSessionId" and a "sessions" object keyed by id, each entry an object ' +
+      'with string "id" equal to its key, "name", "createdAt" and "lastAccessedAt"). ' +
+      (root !== null
+        ? `Where this install has switched releases, an update's copy of the data directory is under ${join(root, 'copy')}, whose copy.json names each copied item's path and which release and time the copy is from; it lists no session made since.`
+        : "This host wasn't started through an install's entry point, so it can't name a copy; if it is a fleet child of an install, its data directory is in that install's copy, under <install root>/copy."),
     );
   }
 
   /** Written whole (writeJsonAtomic), so a stop mid-write leaves the index as it was (#740). */
   save(index: SessionIndex): void {
     mkdirSync(this.dataDir, { recursive: true, mode: PRIVATE_DIR_MODE });
-    writeJsonAtomic(this.indexPath, index);
+    // An index an operator narrowed keeps its mode, and one that is a link is written through it, as the in-place write did.
+    writeJsonAtomic(this.indexPath, index, undefined, { keepMode: true, followLink: true });
   }
 
   private generateId(): string {

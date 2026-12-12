@@ -4,10 +4,11 @@
  * since a parse error's stack names no file.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SessionManager, SessionsIndexUnreadable } from '../src/session-manager.js';
+import { handleCommand } from '../src/commands.js';
 import { StartRefusal } from '../src/update/host.js';
 
 const INDEX = join(import.meta.dir, '..', 'src', 'index.ts');
@@ -25,11 +26,13 @@ beforeEach(() => {
 });
 afterEach(() => { rmSync(root, { recursive: true, force: true }); });
 
-const words = (data: string, why: string, found = '', copy = "A host that isn't an install keeps no copy of the index.") =>
+const NO_COPY = "This host wasn't started through an install's entry point, so it can't name a copy; if it is a fleet child of an install, its data directory is in that install's copy, under <install root>/copy.";
+const words = (data: string, why: string, found = '', copy = NO_COPY) =>
   `The sessions index, ${join(data, 'sessions.json')}, isn't the JSON the host wrote (${why}). It is as it was, and the ` +
-  `sessions' stores are untouched in ${join(data, 'sessions')}${found}. To go on, move the file aside: the host then begins ` +
-  'a new session, and those sessions stay unlisted until an index names them (an object with "version": 1, "activeSessionId" ' +
-  `and a "sessions" object keyed by id, each entry as the host writes it). ${copy}`;
+  `sessions' stores are untouched in ${join(data, 'sessions')}${found}. To go on, move the file aside: the next start begins ` +
+  'a new session, and those sessions stay unlisted until an index names them (an object with "version": 1, a string "activeSessionId" ' +
+  'and a "sessions" object keyed by id, each entry an object with string "id" equal to its key, "name", "createdAt" and ' +
+  `"lastAccessedAt"). ${copy}`;
 
 async function start(data: string): Promise<{ exitCode: number; stderr: string; reachedSocket: boolean }> {
   const socket = join(data, 'ipc.sock');
@@ -106,30 +109,71 @@ describe('a torn sessions index', () => {
       expect(refusal).toBeInstanceOf(SessionsIndexUnreadable);
       expect(refusal.message).toBe(words(data, `it parses, but as ${what}`, found));
     }
+    // The entries a listing, a switch by name and the store path read.
+    const entry = { id: 'id-a', name: 'A', createdAt: '2026-12-01T00:00:00.000Z', lastAccessedAt: '2026-12-02T00:00:00.000Z' };
+    for (const [index, why] of [
+      [{ version: 1, sessions: {} }, 'its "activeSessionId" is missing, not a string'],
+      [{ version: 1, activeSessionId: 7, sessions: {} }, 'its "activeSessionId" is a number, not a string'],
+      [{ version: 1, activeSessionId: 'id-a', sessions: { 'id-a': 5 } }, 'its entry "id-a" is a number, not an object'],
+      [{ version: 1, activeSessionId: 'id-a', sessions: { 'id-a': {} } }, 'its entry "id-a" has no string "id"'],
+      [{ version: 1, activeSessionId: 'id-a', sessions: { 'id-a': { ...entry, id: 'id-b' } } }, 'its entry "id-a" has "id" "id-b", not its key'],
+      [{ version: 1, activeSessionId: 'id-a', sessions: { 'id-a': { ...entry, lastAccessedAt: 3 } } }, 'its entry "id-a" has no string "lastAccessedAt"'],
+    ] as const) {
+      expect(refusalOf(JSON.stringify(index)).message).toBe(words(data, `it parses, but ${why}`, found));
+    }
     const had = process.env.CONNECTOME_INSTALL_ROOT;
     process.env.CONNECTOME_INSTALL_ROOT = join(root, 'install');
     try {
       expect(refusalOf('[]').message).toBe(words(data, 'it parses, but as an array', found,
-        `Where this install has switched releases, an update's copy of the data directory is under ${join(root, 'install', 'copy')} and dates from that switch, so it lists no session made since.`));
+        `Where this install has switched releases, an update's copy of the data directory is under ${join(root, 'install', 'copy')}, whose copy.json names each copied item's path and which release and time the copy is from; it lists no session made since.`));
     } finally {
       if (had === undefined) delete process.env.CONNECTOME_INSTALL_ROOT; else process.env.CONNECTOME_INSTALL_ROOT = had;
     }
-    // A real index, with the two listed, loads.
-    writeFileSync(join(data, 'sessions.json'), JSON.stringify({ version: 1, activeSessionId: 'id-a', sessions: { 'id-a': { id: 'id-a' }, 'id-b': { id: 'id-b' } } }));
+    // A real index, with the two listed, loads, and its readers work on it.
+    const full = { 'id-a': entry, 'id-b': { ...entry, id: 'id-b', name: 'B', lastAccessedAt: '2026-12-03T00:00:00.000Z' } };
+    writeFileSync(join(data, 'sessions.json'), JSON.stringify({ version: 1, activeSessionId: 'id-a', sessions: full }));
     expect(Object.keys(sessions.load().sessions)).toEqual(['id-a', 'id-b']);
+    expect(sessions.listSessions().map((s) => s.id)).toEqual(['id-b', 'id-a']);
+    expect(sessions.findSession('b')?.id).toBe('id-b');
   });
 });
 
 describe('the sessions index is written whole', () => {
-  test('save leaves the index and nothing beside it, parseable, after each write', () => {
+  test('save leaves the index and nothing beside it, parseable, after each write; it keeps the mode and writes through a link', () => {
     const data = join(root, 'data');
     const sessions = new SessionManager(data);
     const first = sessions.createSession('First');
     const second = sessions.createSession('Second');
     sessions.setActiveSession(first.id);
     expect(readdirSync(data).filter((entry) => entry.startsWith('sessions.json'))).toEqual(['sessions.json']);
+    // An operator who narrowed the index finds it as narrow after the next save.
+    chmodSync(join(data, 'sessions.json'), 0o600);
+    sessions.renameSession(first.id, 'Renamed');
+    expect(statSync(join(data, 'sessions.json')).mode & 0o777).toBe(0o600);
+    // An index that is a link is written through it, as before.
+    const elsewhere = join(root, 'elsewhere.json');
+    renameSync(join(data, 'sessions.json'), elsewhere);
+    symlinkSync(elsewhere, join(data, 'sessions.json'));
+    const third = sessions.createSession('Third');
+    expect(lstatSync(join(data, 'sessions.json')).isSymbolicLink()).toBe(true);
+    expect(Object.keys((JSON.parse(readFileSync(elsewhere, 'utf8')) as { sessions: Record<string, unknown> }).sessions)).toContain(third.id);
+    sessions.setActiveSession(first.id);
     const index = JSON.parse(readFileSync(join(data, 'sessions.json'), 'utf-8')) as { activeSessionId: string; sessions: Record<string, unknown> };
     expect(index.activeSessionId).toBe(first.id);
-    expect(Object.keys(index.sessions).sort()).toEqual([first.id, second.id].sort());
+    expect(Object.keys(index.sessions).sort()).toEqual([first.id, second.id, third.id].sort());
+  });
+});
+
+describe('an index torn while the host runs', () => {
+  test('/session reports it as its own refusal, on every surface, rather than ending the host', () => {
+    const unreadable = new SessionsIndexUnreadable("The sessions index, x/sessions.json, isn't the JSON the host wrote (y).");
+    const throwing = () => { throw unreadable; };
+    const sessionManager = { load: throwing, listSessions: throwing, getActiveSession: throwing, findSession: throwing, getActiveSessionId: throwing };
+    const app = { framework: { getHostModeStatus: () => ({ mode: 'running' }) } as never, sessionManager: sessionManager as never, recipe: { name: 't' } as never, branchState: {} as never, credentials: null, switchSession: async () => {} };
+    for (const command of ['/session list', '/session', '/session switch x']) {
+      const result = handleCommand(command, app as never);
+      expect(result.refused).toBe(true);
+      expect(result.lines[0]?.text).toBe(unreadable.message);
+    }
   });
 });

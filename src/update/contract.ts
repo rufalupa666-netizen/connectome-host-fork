@@ -497,7 +497,7 @@ function writeAll(fd: number, text: string): void {
 export interface AtomicWriteOptions {
   /** Without `mode`, an existing file keeps the mode it has (a new one gets the umask's). */
   keepMode?: boolean;
-  /** A symbolic link at `path` is followed, and its target written (a link to a file not made yet fails, as a read of it would). */
+  /** A symbolic link at `path` is followed, and its target written; a link to a file not made yet makes that file, as an open through the link would. */
   followLink?: boolean;
   /** JSON.stringify's replacer, for writeJsonAtomic. */
   replacer?: (key: string, value: unknown) => unknown;
@@ -517,7 +517,16 @@ export function writeJsonAtomic(path: string, value: unknown, mode?: number, opt
  *  A write that fails at any step up to its rename, the rename included, tries
  *  to take the temporary file away. Given `mode`, the file gets that mode. */
 export function writeTextAtomic(path: string, text: string, mode?: number, opts: AtomicWriteOptions = {}): void {
-  if (opts.followLink && lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) path = realpathSync(path);
+  if (opts.followLink && lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    // The link's target is written, as an in-place write through the link would write it. A link to a
+    // file not made yet names the file to make, as opening it would; its directory has to exist.
+    try {
+      path = realpathSync(path);
+    } catch {
+      const target = readlinkSync(path);
+      path = isAbsolute(target) ? target : join(dirname(path), target);
+    }
+  }
   if (mode === undefined && opts.keepMode) {
     const had = statSync(path, { throwIfNoEntry: false });
     if (had?.isFile()) mode = had.mode & 0o777;
