@@ -90,6 +90,8 @@ export const JAM_ALERT_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 const DEFAULT_EXPIRY_WARNING_MS = 30 * 60_000;
+/** The longest one step of the account-refused settle timer waits: a longer timer fires at once (2^31-1 ms). */
+const UNTIL_TIMER_STEP_MS = 60 * 60_000;
 const DEFAULT_UNREADABLE_AFTER = 3;
 const EXPIRING_RECHECK_MS = 60_000;
 
@@ -209,16 +211,33 @@ export class CredentialMonitor {
   }
 
   private armUntilTimer(until: number | undefined): void {
-    if (this.untilTimer) clearTimeout(this.untilTimer);
-    this.untilTimer = null;
+    this.clearUntilTimer();
     if (this.disposed || until === undefined) return;
+    // A refusal that arrives at or after its own stated return time is evidence against that time
+    // (a host clock ahead of the provider's, or a stale text): nothing is armed on it.
+    if (until <= this.now()) return;
     // At the time the provider named, the state settles optimistically, as a re-check can't see the account:
     // channels hear "can respond again" then, and if the provider was wrong the next call raises it again.
-    this.untilTimer = setTimeout(() => {
+    // Waited in steps of at most an hour, as armExpiryTimer waits: a timer longer than 2^31-1 ms (24.8 days)
+    // fires at once in Node and Bun, and a monthly limit's return date is often further off than that.
+    const tick = (): void => {
       this.untilTimer = null;
-      if (this.state.kind === 'account-refused') this.settleAfterAuth();
-    }, Math.max(0, until - this.now()));
+      if (this.disposed || this.state.kind !== 'account-refused') return;
+      const left = until - this.now();
+      if (left <= 0) {
+        this.settleAfterAuth();
+        return;
+      }
+      this.untilTimer = setTimeout(tick, Math.min(left, UNTIL_TIMER_STEP_MS));
+      this.untilTimer.unref?.();
+    };
+    this.untilTimer = setTimeout(tick, Math.min(until - this.now(), UNTIL_TIMER_STEP_MS));
     this.untilTimer.unref?.();
+  }
+
+  private clearUntilTimer(): void {
+    if (this.untilTimer) clearTimeout(this.untilTimer);
+    this.untilTimer = null;
   }
 
   private accountRefused(refusal: AccountRefusal, detail: string): PendingState {
@@ -226,8 +245,9 @@ export class CredentialMonitor {
       : refusal.reason === 'low-balance' ? 'its credit balance is too low' : 'the organization is disabled';
     return {
       kind: 'account-refused',
-      // The return time rides in `until`, shown by /auth and the notices on their own line, not here twice.
-      message: `${this.source.provider} refuses the account: ${reason} — not the credential (${trim(detail)})`,
+      // The return time is in the message, as quota-spent's "resets" and auth-expiring's time are: the Web UI
+      // renders the message alone. It rides in `until` too, for the notices' own line and a fleet parent.
+      message: `${this.source.provider} refuses the account: ${reason}${refusal.until !== undefined ? `; access returns ${new Date(refusal.until).toISOString()}` : ''} — not the credential (${trim(detail)})`,
       // The source's capability, as for every other state; that no refresh is offered here is said by `actions`.
       rotatable: this.source.canRefresh(),
       reason: refusal.reason,
@@ -584,6 +604,8 @@ export class CredentialMonitor {
     };
     const same = prev.kind === state.kind && prev.message === state.message;
     this.state = state;
+    // The settle at the provider's time belongs to account-refused alone; leaving the state drops it.
+    if (state.kind !== 'account-refused') this.clearUntilTimer();
     if (same) return;
     const data = this.alertData(state);
     if (prev.kind !== 'ok' && prev.kind !== state.kind) {

@@ -109,9 +109,13 @@ describe('/auth', () => {
       reason: 'usage-limit', until: Date.UTC(2026, 11, 9), rotatable: false,
       actions: [{ id: 'recheck', label: 'Re-check' }, { id: 'set-token', label: 'Paste new token' }],
     });
+    // On the host's own console the message carries the reason and the time: no second line.
     const texts = handleCommand('/auth', app({ snapshot: () => refused, runAction: async () => refused })).lines.map((l) => l.text);
-    expect(texts).toContain('  account: its API usage limit is reached; access returns 2026-12-09T00:00:00.000Z');
-    const low = { ...refused, reason: 'low-balance' as const, until: undefined };
+    expect(texts.some((t) => t.startsWith('  account:'))).toBe(false);
+    // A fleet parent's projection blanks the message: the line says why, and when.
+    const blank = { ...refused, message: '' };
+    expect(handleCommand('/auth', app({ snapshot: () => blank, runAction: async () => blank })).lines.map((l) => l.text)).toContain('  account: its API usage limit is reached; access returns 2026-12-09T00:00:00.000Z');
+    const low = { ...blank, reason: 'low-balance' as const, until: undefined };
     expect(handleCommand('/auth', app({ snapshot: () => low, runAction: async () => low })).lines.map((l) => l.text)).toContain('  account: its credit balance is too low');
   });
 });

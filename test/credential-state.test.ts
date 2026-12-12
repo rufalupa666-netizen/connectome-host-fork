@@ -683,6 +683,8 @@ describe('panel ops', () => {
 });
 
 describe('CredentialMonitor — account refusals', () => {
+  // The clock is pinned before LIMIT's date, so no refusal in this block arms a settle that is already due.
+  const NOW = Date.UTC(2026, 11, 3, 12);
   const typed = (text: string) => Object.assign(new Error(text), { type: 'auth', retryable: false });
   const LIMIT = 'You have reached your specified API usage limits. You will regain access on 2026-12-09 at 00:00 UTC.';
 
@@ -700,13 +702,13 @@ describe('CredentialMonitor — account refusals', () => {
   });
 
   test('a usage limit is the account refused, with the time the provider names and no rotation, not the credential rejected', () => {
-    const { monitor, alerts } = harness({ source: { canRefresh: () => true, refresh: async () => {}, setToken: async () => {} } });
+    const { monitor, alerts } = harness({ now: () => NOW, source: { canRefresh: () => true, refresh: async () => {}, setToken: async () => {} } });
     try {
       monitor.observeError(typed(LIMIT));
       const s = monitor.snapshot();
       expect(s.kind).toBe('account-refused');
       // The return time rides in `until` alone; /auth and the notices print it on their own line.
-      expect(s.message).toBe(`anthropic refuses the account: its API usage limit is reached — not the credential (${LIMIT})`);
+      expect(s.message).toBe(`anthropic refuses the account: its API usage limit is reached; access returns 2026-12-09T00:00:00.000Z — not the credential (${LIMIT})`);
       expect(s.until).toBe(Date.UTC(2026, 11, 9));
       expect(s.reason).toBe('usage-limit');
       // No refresh offered: another credential of the same account is refused the same way. `rotatable` stays the
@@ -725,8 +727,8 @@ describe('CredentialMonitor — account refusals', () => {
   });
 
   test('a low balance and a disabled organization say so, with a hint that fits each', () => {
-    const low = harness();
-    const off = harness();
+    const low = harness({ now: () => NOW });
+    const off = harness({ now: () => NOW });
     try {
       low.monitor.observeError(typed('Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.'));
       expect(low.monitor.snapshot().kind).toBe('account-refused');
@@ -742,7 +744,7 @@ describe('CredentialMonitor — account refusals', () => {
   });
 
   test('a source that can refresh keeps rotatable true while refused, and still gets no refresh action', () => {
-    const { monitor, alerts } = harness({ source: { canRefresh: () => true, refresh: async () => {} } });
+    const { monitor, alerts } = harness({ now: () => NOW, source: { canRefresh: () => true, refresh: async () => {} } });
     try {
       monitor.observeError(typed(LIMIT));
       expect(monitor.snapshot().rotatable).toBe(true);
@@ -753,13 +755,44 @@ describe('CredentialMonitor — account refusals', () => {
 
   test('at the time the provider named, the state settles on its own and the channels hear the clear', async () => {
     const until = Date.UTC(2026, 11, 9);
-    const { monitor, alerts } = harness({ now: () => until - 50 });
+    // A clock that runs, 50 ms short of the date: the timer re-reads it when it wakes.
+    const start = Date.now();
+    const { monitor, alerts } = harness({ now: () => until - 50 + (Date.now() - start) });
     try {
       monitor.observeError(typed(LIMIT));
       expect(monitor.snapshot().kind).toBe('account-refused');
       await new Promise((r) => setTimeout(r, 200));
       expect(monitor.snapshot().kind).toBe('ok');
       expect(alerts.map((a) => a.kind)).toEqual(['account-refused', 'account-refused-clear']);
+    } finally { monitor.dispose(); }
+  });
+
+  test('a return date further off than one timer can wait is waited for in steps, and a past one arms nothing', async () => {
+    const until = Date.UTC(2026, 11, 9);
+    const far = harness({ now: () => until - 29 * 86_400_000 });
+    const past = harness({ now: () => until + 1_000 });
+    try {
+      far.monitor.observeError(typed(LIMIT));
+      past.monitor.observeError(typed(LIMIT));
+      await new Promise((r) => setTimeout(r, 30));
+      // 29 days is past 2^31-1 ms: a single timer would have fired at once and cleared the state.
+      expect(far.monitor.snapshot().kind).toBe('account-refused');
+      expect(far.alerts.map((a) => a.kind)).toEqual(['account-refused']);
+      expect((far.monitor as unknown as { untilTimer: unknown }).untilTimer).not.toBeNull();
+      // A refusal at or after its own return time is evidence against that time.
+      expect(past.monitor.snapshot().kind).toBe('account-refused');
+      expect((past.monitor as unknown as { untilTimer: unknown }).untilTimer).toBeNull();
+    } finally { far.monitor.dispose(); past.monitor.dispose(); }
+  });
+
+  test('leaving the state drops the armed timer', () => {
+    const until = Date.UTC(2026, 11, 9);
+    const { monitor } = harness({ now: () => until - 50 });
+    try {
+      monitor.observeError(typed(LIMIT));
+      expect((monitor as unknown as { untilTimer: unknown }).untilTimer).not.toBeNull();
+      monitor.observeSuccess();
+      expect((monitor as unknown as { untilTimer: unknown }).untilTimer).toBeNull();
     } finally { monitor.dispose(); }
   });
 
@@ -778,7 +811,7 @@ describe('CredentialMonitor — account refusals', () => {
   });
 
   test('a credential the provider rejects is still auth-rejected, with rotation offered', () => {
-    const { monitor } = harness({ source: { canRefresh: () => true, refresh: async () => {} } });
+    const { monitor } = harness({ now: () => NOW, source: { canRefresh: () => true, refresh: async () => {} } });
     try {
       monitor.observeError(Object.assign(new Error('invalid x-api-key'), { type: 'auth', retryable: false, httpStatus: 401 }));
       expect(monitor.snapshot().kind).toBe('auth-rejected');
@@ -791,7 +824,7 @@ describe('CredentialMonitor — account refusals', () => {
     for (const status of [200, 403]) {
       const alerts: string[] = [];
       const source = new AnthropicOAuthCredentials({ token: 'sk-ant-oat01-x', baseURL: 'http://example.invalid', fetchImpl: async () => new Response('{}', { status }) });
-      const monitor = new CredentialMonitor({ source, quotaMeter: null, modelFor: () => 'claude-fable-5-1', alert: (k) => alerts.push(k) });
+      const monitor = new CredentialMonitor({ source, quotaMeter: null, modelFor: () => 'claude-fable-5-1', alert: (k) => alerts.push(k), now: () => NOW });
       try {
         monitor.observeError(typed(LIMIT));
         const after = await monitor.runAction('recheck');
@@ -810,7 +843,7 @@ describe('CredentialMonitor — account refusals', () => {
     for (const [status, kind] of [[200, 'ok'], [401, 'auth-rejected']] as const) {
       const alerts: string[] = [];
       const source = new AnthropicOAuthCredentials({ token: 'sk-ant-oat01-x', baseURL: 'http://example.invalid', fetchImpl: async () => new Response('{}', { status }) });
-      const monitor = new CredentialMonitor({ source, quotaMeter: null, modelFor: () => 'claude-fable-5-1', alert: (k) => alerts.push(k) });
+      const monitor = new CredentialMonitor({ source, quotaMeter: null, modelFor: () => 'claude-fable-5-1', alert: (k) => alerts.push(k), now: () => NOW });
       try {
         monitor.observeError(typed(LIMIT));
         const after = await monitor.runAction('set-token', { token: 'sk-ant-oat01-y' });
